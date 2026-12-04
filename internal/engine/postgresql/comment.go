@@ -13,7 +13,9 @@ import (
 // protobuf SourceCodeInfo. A comment on the same line after a token is the
 // trailing comment of the element that owns that token. Comments on their own
 // lines belong to the next token: the paragraph directly above it is leading
-// and earlier paragraphs are detached.
+// and earlier paragraphs are detached. The paragraph directly after a token is
+// its trailing comment when it is followed by an empty line or the end of the
+// scope (")", ";" or the end of the file) instead of directly by the next token.
 type CommentsDispatcher struct {
 	contents  string
 	locations *SourceLocations
@@ -144,6 +146,60 @@ func newCommentDispatcher(contents string, locations *SourceLocations) (*Comment
 
 	// paragraphs are runs of own-line comments without an empty line between them.
 	var paragraphs [][]*Comment
+	// afterPrev is true when the first paragraph starts on the line after the
+	// previous token or its same-line comment, with no empty line between.
+	var afterPrev bool
+	// prevEnd is the end of the previous token or of its same-line comment.
+	var prevEnd int32
+
+	// flush assigns the pending paragraphs. next is nil at the end of the file.
+	// Like protoc, the first paragraph is the trailing comment of the previous
+	// token when it follows that token directly and is not followed directly by
+	// the next token. The paragraph directly above the next token is its
+	// leading comment, and all other paragraphs are detached.
+	flush := func(next *nodes.ScanToken) {
+		if len(paragraphs) == 0 {
+			return
+		}
+		texts := make([]string, 0, len(paragraphs))
+		for _, p := range paragraphs {
+			lines := make([]string, 0, len(p))
+			for _, c := range p {
+				lines = append(lines, c.Text)
+			}
+			texts = append(texts, strings.Join(lines, "\n"))
+		}
+		lastEnd := paragraphs[len(paragraphs)-1]
+		nextStart := int32(len(contents))
+		endOfScope := next == nil
+		if next != nil {
+			nextStart = next.Start
+			endOfScope = next.Token == nodes.Token_ASCII_41 || next.Token == nodes.Token_ASCII_59
+		}
+		separated := hasBlankLine(contents[lastEnd[len(lastEnd)-1].End:nextStart])
+		paragraphs = nil
+
+		if n := len(d.tokens); n != 0 && afterPrev && (len(texts) > 1 || separated || endOfScope) {
+			if prev, ok := d.trailing[n-1]; ok {
+				d.trailing[n-1] = prev + "\n" + texts[0]
+			} else {
+				d.trailing[n-1] = texts[0]
+			}
+			texts = texts[1:]
+		}
+		if len(texts) == 0 {
+			return
+		}
+		var lc leadingComments
+		if separated || endOfScope {
+			lc.detached = texts
+		} else {
+			lc.detached = texts[:len(texts)-1]
+			lc.leading = texts[len(texts)-1]
+		}
+		d.leading[len(d.tokens)] = lc
+	}
+
 	for _, token := range result.Tokens {
 		switch token.Token {
 		case nodes.Token_SQL_COMMENT, nodes.Token_C_COMMENT:
@@ -160,6 +216,7 @@ func newCommentDispatcher(contents string, locations *SourceLocations) (*Comment
 				rest, _, _ := strings.Cut(contents[c.End:], "\n")
 				if _, seen := d.trailing[n-1]; !seen && strings.TrimSpace(rest) == "" {
 					d.trailing[n-1] = c.Text
+					prevEnd = c.End
 				}
 				continue
 			}
@@ -170,32 +227,17 @@ func newCommentDispatcher(contents string, locations *SourceLocations) (*Comment
 					paragraphs[n-1] = append(last, c)
 					continue
 				}
+			} else {
+				afterPrev = !hasBlankLine(contents[prevEnd:c.Start])
 			}
 			paragraphs = append(paragraphs, []*Comment{c})
 		default:
-			if n := len(paragraphs); n != 0 {
-				var texts []string
-				for _, p := range paragraphs {
-					var lines []string
-					for _, c := range p {
-						lines = append(lines, c.Text)
-					}
-					texts = append(texts, strings.Join(lines, "\n"))
-				}
-				last := paragraphs[n-1]
-				var lc leadingComments
-				if hasBlankLine(contents[last[len(last)-1].End:token.Start]) {
-					lc.detached = texts
-				} else {
-					lc.detached = texts[:n-1]
-					lc.leading = texts[n-1]
-				}
-				d.leading[len(d.tokens)] = lc
-				paragraphs = nil
-			}
+			flush(token)
 			d.tokens = append(d.tokens, token)
+			prevEnd = token.End
 		}
 	}
+	flush(nil)
 
 	return d, nil
 }
