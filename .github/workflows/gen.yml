@@ -1,6 +1,8 @@
 name: sqlc-pg-gen
 on:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   gen:
     name: sqlc-pg-gen
