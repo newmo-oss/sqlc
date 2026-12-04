@@ -98,6 +98,9 @@ func Walk(f Visitor, node ast.Node) {
 	case *ast.DropSchemaStmt:
 		// pass
 
+	case *ast.DropIndexStmt:
+		// pass
+
 	case *ast.DropTableStmt:
 		// pass
 

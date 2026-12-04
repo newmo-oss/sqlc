@@ -36,6 +36,7 @@ func (n *CreateTableStmt) Format(buf *TrackedBuffer, d format.Dialect) {
 }
 
 type CreateTableConstraint struct {
+	Name       string
 	Keys       []string
 	Primary    bool
 	Unique     bool
