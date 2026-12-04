@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/sqlc-dev/sqlc/internal/sql/ast"
 	"github.com/sqlc-dev/sqlc/internal/sql/sqlerr"
@@ -373,8 +374,25 @@ func (c *Catalog) createTable(stmt *ast.CreateTableStmt) error {
 	return nil
 }
 
+// defaultConstraintName follows PostgreSQL's naming of unnamed constraints, so that a later
+// DROP CONSTRAINT can find them. It does not truncate to 63 bytes or disambiguate duplicates.
+func defaultConstraintName(table string, constraint *ast.CreateTableConstraint) string {
+	switch {
+	case constraint.Primary:
+		return table + "_pkey"
+	case constraint.Unique:
+		return table + "_" + strings.Join(constraint.Keys, "_") + "_key"
+	default:
+		return table + "_" + strings.Join(constraint.Keys, "_") + "_fkey"
+	}
+}
+
 func (table *Table) addConstraints(constraints []*ast.CreateTableConstraint) {
 	for _, constraint := range constraints {
+		name := constraint.Name
+		if name == "" {
+			name = defaultConstraintName(table.Rel.Name, constraint)
+		}
 		switch {
 		case constraint.Primary || constraint.Unique:
 			var elems []*IndexElem
@@ -387,7 +405,7 @@ func (table *Table) addConstraints(constraints []*ast.CreateTableConstraint) {
 			}
 			table.Indexes = append(table.Indexes, &Index{
 				Name:           "", // cannot define index name by table constraints
-				ConstraintName: constraint.Name,
+				ConstraintName: name,
 				Elems:          elems,
 				IsUnique:       constraint.Unique,
 				IsPrimary:      constraint.Primary,
@@ -398,7 +416,7 @@ func (table *Table) addConstraints(constraints []*ast.CreateTableConstraint) {
 				table.Constraints = &TableConstraints{}
 			}
 			table.Constraints.ForeignKeys = append(table.Constraints.ForeignKeys, &ForeginKeyConstraint{
-				ConstraintName: constraint.Name,
+				ConstraintName: name,
 				Rel: &ast.TableName{
 					Name: constraint.RefTable,
 				},

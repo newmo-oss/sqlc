@@ -745,7 +745,6 @@ func convertColumnTypeName(col *nodes.ColumnDef) (*ast.TypeName, error) {
 	return typeName, nil
 }
 
-// convertColumnWithConstraints also returns the constraints written inline on the column.
 func convertColumnWithConstraints(col *nodes.ColumnDef, isPrimary bool, dispatcher *CommentsDispatcher, dialect format.Dialect) (*ast.ColumnDef, []*ast.CreateTableConstraint, error) {
 	var constraints []*ast.CreateTableConstraint
 	var isGenerated bool

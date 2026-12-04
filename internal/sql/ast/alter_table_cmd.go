@@ -39,10 +39,9 @@ func (t AlterTableType) String() string {
 }
 
 type AlterTableCmd struct {
-	Subtype AlterTableType
-	Name    *string
-	Def     *ColumnDef
-	// Constraints holds the table constraints of AT_AddConstraint and the inline column constraints of AT_AddColumn.
+	Subtype     AlterTableType
+	Name        *string
+	Def         *ColumnDef
 	Constraints []*CreateTableConstraint
 	Newowner    *RoleSpec
 	Behavior    DropBehavior
