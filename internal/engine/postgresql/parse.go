@@ -507,7 +507,10 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 
 						var rawExprStr string
 						if nodeConstraint.Constraint.RawExpr != nil {
-							rawExprStr = ast.Format(convertNode(nodeConstraint.Constraint.RawExpr), dialect)
+							rawExprStr, err = deparseExpr(nodeConstraint.Constraint.RawExpr)
+							if err != nil {
+								return nil, fmt.Errorf("deparse expression of column %s: %w", item.ColumnDef.Colname, err)
+							}
 						}
 
 						switch nodeConstraint.Constraint.Contype {
