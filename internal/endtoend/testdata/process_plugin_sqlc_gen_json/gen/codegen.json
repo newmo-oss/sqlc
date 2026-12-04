@@ -80885,7 +80885,7 @@
       "excluded_columns": []
     }
   ],
-  "sqlc_version": "v1.30.0",
+  "sqlc_version": "v1.31.1",
   "plugin_options": "eyJmaWxlbmFtZSI6ImNvZGVnZW4uanNvbiIsImluZGVudCI6IiAgIn0=",
   "global_options": ""
 }
