@@ -1747,6 +1747,7 @@ func convertIndexStmt(n *pg.IndexStmt) *ast.IndexStmt {
 		// WhereClause は ast.Format が完全にサポートされていないのと
 		// Deparse で直接指定するとエラーになるため、 SELECT statement を使って変換する。
 		stmt, err := Deparse(&pg.ParseResult{
+			Version: parseTreeVersion(),
 			Stmts: []*pg.RawStmt{
 				{
 					Stmt: &pg.Node{
