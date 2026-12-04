@@ -8,6 +8,9 @@ const (
 	AT_DropColumn
 	AT_DropNotNull
 	AT_SetNotNull
+	AT_AddConstraint
+	AT_DropConstraint
+	AT_ColumnDefault
 )
 
 type AlterTableType int
@@ -24,18 +27,26 @@ func (t AlterTableType) String() string {
 		return "DropNotNull"
 	case AT_SetNotNull:
 		return "SetNotNull"
+	case AT_AddConstraint:
+		return "AddConstraint"
+	case AT_DropConstraint:
+		return "DropConstraint"
+	case AT_ColumnDefault:
+		return "ColumnDefault"
 	default:
 		return "Unknown"
 	}
 }
 
 type AlterTableCmd struct {
-	Subtype   AlterTableType
-	Name      *string
-	Def       *ColumnDef
-	Newowner  *RoleSpec
-	Behavior  DropBehavior
-	MissingOk bool
+	Subtype AlterTableType
+	Name    *string
+	Def     *ColumnDef
+	// Constraints holds the table constraints of AT_AddConstraint and the inline column constraints of AT_AddColumn.
+	Constraints []*CreateTableConstraint
+	Newowner    *RoleSpec
+	Behavior    DropBehavior
+	MissingOk   bool
 }
 
 func (n *AlterTableCmd) Pos() int {

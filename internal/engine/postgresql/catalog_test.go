@@ -353,9 +353,11 @@ func TestUpdate(t *testing.T) {
 								},
 							},
 							{
-								Name:           "baz",
-								Type:           ast.TypeName{Name: "bool"},
-								SourceLocation: nil,
+								Name: "baz",
+								Type: ast.TypeName{Name: "bool", Typmods: &ast.List{}},
+								SourceLocation: &catalog.SourceLocation{
+									Filename: "test", StartLine: 2, StartColumn: 30,
+								},
 							},
 						},
 						Constraints: &catalog.TableConstraints{},
@@ -1004,6 +1006,112 @@ func TestUpdate(t *testing.T) {
 				},
 			},
 		},
+		// alter table add constraint
+		{
+			`
+			CREATE TABLE users (id integer, email text);
+			CREATE TABLE posts (id integer, user_id integer);
+			-- users pkey
+			ALTER TABLE ONLY users ADD CONSTRAINT users_pkey PRIMARY KEY (id);
+			ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email);
+			ALTER TABLE ONLY posts ADD CONSTRAINT posts_user_fk FOREIGN KEY (user_id) REFERENCES users(id);
+			`,
+			&catalog.Schema{Name: "main", Tables: []*catalog.Table{
+				{Rel: &ast.TableName{Name: "users"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, IsNotNull: true, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 23}},
+					{Name: "email", Type: ast.TypeName{Name: "text", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 35}}}, Indexes: []*catalog.Index{{ConstraintName: "users_pkey", Elems: []*catalog.IndexElem{{Name: "id", Ordering: 1, NullsOrdering: 1}}, IsPrimary: true, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 4, StartColumn: 30, LeadingComments: " users pkey"}},
+					{ConstraintName: "users_email_key", Elems: []*catalog.IndexElem{{Name: "email", Ordering: 1, NullsOrdering: 1}}, IsUnique: true, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 5, StartColumn: 25}}}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 3}},
+				{Rel: &ast.TableName{Name: "posts"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 23}},
+					{Name: "user_id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 35}}}, Indexes: []*catalog.Index{}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{{ConstraintName: "posts_user_fk", Rel: &ast.TableName{Name: "users"}, RelColumns: []string{"id"}, Columns: []string{"user_id"}}}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 3}},
+			}},
+		},
+		// alter table add column
+		{
+			`
+			CREATE TABLE t (id integer);
+			-- name doc
+			ALTER TABLE t ADD COLUMN name varchar(255) NOT NULL DEFAULT '';
+			ALTER TABLE t ADD COLUMN uid integer UNIQUE REFERENCES t(id);
+			`,
+			&catalog.Schema{Name: "main", Tables: []*catalog.Table{
+				{Rel: &ast.TableName{Name: "t"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 19}},
+					{Name: "name", Type: ast.TypeName{Schema: "pg_catalog", Name: "varchar", Typmods: &ast.List{Items: []ast.Node{&ast.A_Const{Val: &ast.Integer{Ival: 255}}}}}, IsNotNull: true, HasDefault: true, DefaultExpr: `''`, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 3, StartColumn: 28, LeadingComments: " name doc"}},
+					{Name: "uid", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 4, StartColumn: 28}}}, Indexes: []*catalog.Index{{Elems: []*catalog.IndexElem{{Name: "uid", Ordering: 1, NullsOrdering: 1}}, IsUnique: true}}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{{Rel: &ast.TableName{Name: "t"}, RelColumns: []string{"id"}, Columns: []string{"uid"}}}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 3}},
+			}},
+		},
+		// alter column type
+		{
+			`
+			CREATE TABLE t (name varchar(10) NOT NULL);
+			ALTER TABLE t ALTER COLUMN name TYPE varchar(100);
+			`,
+			&catalog.Schema{Name: "main", Tables: []*catalog.Table{
+				{Rel: &ast.TableName{Name: "t"}, Columns: []*catalog.Column{{Name: "name", Type: ast.TypeName{Schema: "pg_catalog", Name: "varchar", Typmods: &ast.List{Items: []ast.Node{&ast.A_Const{Val: &ast.Integer{Ival: 100}}}}}, IsNotNull: true, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 19}}}, Indexes: []*catalog.Index{}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 3}},
+			}},
+		},
+		// alter column set and drop default
+		{
+			`
+			CREATE TABLE t (id integer DEFAULT 1, c integer);
+			ALTER TABLE t ALTER COLUMN c SET DEFAULT 5;
+			ALTER TABLE t ALTER COLUMN id DROP DEFAULT;
+			`,
+			&catalog.Schema{Name: "main", Tables: []*catalog.Table{
+				{Rel: &ast.TableName{Name: "t"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 19}},
+					{Name: "c", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, HasDefault: true, DefaultExpr: `5`, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 41}}}, Indexes: []*catalog.Index{}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 3}},
+			}},
+		},
+		// drop constraint and drop index
+		{
+			`
+			CREATE TABLE p (id integer PRIMARY KEY);
+			CREATE TABLE t (
+			id integer,
+			name text,
+			pid integer,
+			CONSTRAINT t_pkey PRIMARY KEY (id),
+			CONSTRAINT t_pid_fkey FOREIGN KEY (pid) REFERENCES p (id)
+			);
+			CREATE INDEX t_name_idx ON t (name);
+			ALTER TABLE t DROP CONSTRAINT t_pkey;
+			ALTER TABLE t DROP CONSTRAINT t_pid_fkey;
+			DROP INDEX t_name_idx;
+			`,
+			&catalog.Schema{Name: "main", Tables: []*catalog.Table{
+				{Rel: &ast.TableName{Name: "p"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, IsNotNull: true, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 19}}}, Indexes: []*catalog.Index{{Elems: []*catalog.IndexElem{{Name: "id", Ordering: 1, NullsOrdering: 1}}, IsPrimary: true}}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 3}},
+				{Rel: &ast.TableName{Name: "t"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, IsNotNull: true, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 3, StartColumn: 3}},
+					{Name: "name", Type: ast.TypeName{Name: "text", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 4, StartColumn: 3}},
+					{Name: "pid", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 5, StartColumn: 3}}}, Indexes: []*catalog.Index{}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 3}},
+			}},
+		},
+		// drop column
+		{
+			`
+			CREATE TABLE p (id integer PRIMARY KEY);
+			CREATE TABLE t (id integer, name text UNIQUE, pid integer REFERENCES p(id));
+			CREATE INDEX t_name_idx ON t (name);
+			ALTER TABLE t DROP COLUMN name;
+			ALTER TABLE t DROP COLUMN pid;
+			`,
+			&catalog.Schema{Name: "main", Tables: []*catalog.Table{
+				{Rel: &ast.TableName{Name: "p"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, IsNotNull: true, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 19}}}, Indexes: []*catalog.Index{{Elems: []*catalog.IndexElem{{Name: "id", Ordering: 1, NullsOrdering: 1}}, IsPrimary: true}}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 3}},
+				{Rel: &ast.TableName{Name: "t"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 19}}}, Indexes: []*catalog.Index{}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 3}},
+			}},
+		},
+		// rename column
+		{
+			`
+			CREATE TABLE p (id integer PRIMARY KEY);
+			CREATE TABLE t (id integer, pid integer REFERENCES p(id));
+			CREATE INDEX t_pid_idx ON t (pid);
+			ALTER TABLE t RENAME COLUMN pid TO parent_id;
+			ALTER TABLE p RENAME COLUMN id TO pk;
+			`,
+			&catalog.Schema{Name: "main", Tables: []*catalog.Table{
+				{Rel: &ast.TableName{Name: "p"}, Columns: []*catalog.Column{{Name: "pk", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, IsNotNull: true, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 19}}}, Indexes: []*catalog.Index{{Elems: []*catalog.IndexElem{{Name: "pk", Ordering: 1, NullsOrdering: 1}}, IsPrimary: true}}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 1, StartColumn: 3}},
+				{Rel: &ast.TableName{Name: "t"}, Columns: []*catalog.Column{{Name: "id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 19}},
+					{Name: "parent_id", Type: ast.TypeName{Schema: "pg_catalog", Name: "int4", Typmods: &ast.List{}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 31}}}, Indexes: []*catalog.Index{{Elems: []*catalog.IndexElem{{Name: "parent_id", Ordering: 1, NullsOrdering: 1}}, Name: "t_pid_idx", SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 3, StartColumn: 3}}}, Constraints: &catalog.TableConstraints{ForeignKeys: []*catalog.ForeginKeyConstraint{{Rel: &ast.TableName{Name: "p"}, RelColumns: []string{"pk"}, Columns: []string{"parent_id"}}}}, SourceLocation: &catalog.SourceLocation{Filename: "test", StartLine: 2, StartColumn: 3}},
+			}},
+		},
 	} {
 		test := tc
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
@@ -1037,6 +1145,7 @@ func TestUpdate(t *testing.T) {
 			if diff := cmp.Diff(e, c,
 				cmpopts.EquateEmpty(),
 				cmpopts.IgnoreUnexported(catalog.Column{}),
+				cmpopts.IgnoreFields(ast.A_Const{}, "Location"),
 				cmpopts.IgnoreFields(ast.TypeName{}, "Names", "TypeOid", "Setof", "PctType", "Typemod", "ArrayBounds", "Location"),
 			); diff != "" {
 				t.Log(test.stmt)

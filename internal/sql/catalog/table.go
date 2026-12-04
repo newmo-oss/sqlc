@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/sqlc-dev/sqlc/internal/sql/ast"
 	"github.com/sqlc-dev/sqlc/internal/sql/sqlerr"
@@ -26,9 +27,10 @@ type TableConstraints struct {
 }
 
 type ForeginKeyConstraint struct {
-	Rel        *ast.TableName
-	RelColumns []string
-	Columns    []string
+	ConstraintName string
+	Rel            *ast.TableName
+	RelColumns     []string
+	Columns        []string
 }
 
 func checkMissing(err error, missingOK bool) error {
@@ -68,6 +70,7 @@ func (c *Catalog) addColumn(table *Table, cmd *ast.AlterTableCmd) error {
 		return err
 	}
 	table.Columns = append(table.Columns, tc)
+	table.addConstraints(cmd.Constraints)
 	return nil
 }
 
@@ -104,6 +107,7 @@ func (c *Catalog) dropColumn(table *Table, cmd *ast.AlterTableCmd) error {
 		}
 	}
 	table.Columns = append(table.Columns[:index], table.Columns[index+1:]...)
+	c.dropColumnReferences(table, col.Name)
 	return nil
 }
 
@@ -196,6 +200,12 @@ func isStmtImplemented(stmt *ast.AlterTableStmt) bool {
 				implemented = true
 			case ast.AT_SetNotNull:
 				implemented = true
+			case ast.AT_AddConstraint:
+				implemented = true
+			case ast.AT_DropConstraint:
+				implemented = true
+			case ast.AT_ColumnDefault:
+				implemented = true
 			}
 		}
 	}
@@ -232,6 +242,15 @@ func (c *Catalog) alterTable(stmt *ast.AlterTableStmt) error {
 				}
 			case ast.AT_SetNotNull:
 				if err := table.setNotNull(cmd); err != nil {
+					return err
+				}
+			case ast.AT_AddConstraint:
+				table.addConstraints(cmd.Constraints)
+				table.setPrimaryKeyNotNull(cmd.Constraints)
+			case ast.AT_DropConstraint:
+				table.dropConstraint(*cmd.Name)
+			case ast.AT_ColumnDefault:
+				if err := table.setColumnDefault(cmd); err != nil {
 					return err
 				}
 			}
@@ -285,6 +304,7 @@ func (c *Catalog) createTable(stmt *ast.CreateTableStmt) error {
 	tbl := Table{
 		Rel:            stmt.Name,
 		Comment:        stmt.Comment,
+		Constraints:    &TableConstraints{},
 		SourceLocation: convertSourceLocation(stmt.SourceLocation),
 	}
 	coltype := make(map[string]ast.TypeName) // used to check for duplicate column names
@@ -347,50 +367,158 @@ func (c *Catalog) createTable(stmt *ast.CreateTableStmt) error {
 		}
 	}
 
-	// define indexes from constraints
-	for _, constraint := range stmt.Constraints {
-		if !constraint.Primary && !constraint.Unique {
-			continue
-		}
-
-		var elems []*IndexElem
-		for _, key := range constraint.Keys {
-			elems = append(elems, &IndexElem{
-				Name:          key,
-				Ordering:      SortByDirDefault,
-				NullsOrdering: SortByNullsDefault,
-			})
-		}
-		tbl.Indexes = append(tbl.Indexes, &Index{
-			Name:           "", // cannot define index name by table constraints
-			Elems:          elems,
-			IsUnique:       constraint.Unique,
-			IsPrimary:      constraint.Primary,
-			SourceLocation: convertSourceLocation(constraint.SourceLocation),
-		})
-	}
-
-	// define table constraints
-	var foreignKeys []*ForeginKeyConstraint
-	for _, constraint := range stmt.Constraints {
-		if !constraint.ForeignKey {
-			continue
-		}
-
-		foreignKeys = append(foreignKeys, &ForeginKeyConstraint{
-			Rel: &ast.TableName{
-				Name: constraint.RefTable,
-			},
-			RelColumns: constraint.RefColumns,
-			Columns:    constraint.Keys,
-		})
-	}
-
-	tbl.Constraints = &TableConstraints{
-		ForeignKeys: foreignKeys,
-	}
+	tbl.addConstraints(stmt.Constraints)
 
 	schema.Tables = append(schema.Tables, &tbl)
+	return nil
+}
+
+func (table *Table) addConstraints(constraints []*ast.CreateTableConstraint) {
+	for _, constraint := range constraints {
+		switch {
+		case constraint.Primary || constraint.Unique:
+			var elems []*IndexElem
+			for _, key := range constraint.Keys {
+				elems = append(elems, &IndexElem{
+					Name:          key,
+					Ordering:      SortByDirDefault,
+					NullsOrdering: SortByNullsDefault,
+				})
+			}
+			table.Indexes = append(table.Indexes, &Index{
+				Name:           "", // cannot define index name by table constraints
+				ConstraintName: constraint.Name,
+				Elems:          elems,
+				IsUnique:       constraint.Unique,
+				IsPrimary:      constraint.Primary,
+				SourceLocation: convertSourceLocation(constraint.SourceLocation),
+			})
+		case constraint.ForeignKey:
+			if table.Constraints == nil {
+				table.Constraints = &TableConstraints{}
+			}
+			table.Constraints.ForeignKeys = append(table.Constraints.ForeignKeys, &ForeginKeyConstraint{
+				ConstraintName: constraint.Name,
+				Rel: &ast.TableName{
+					Name: constraint.RefTable,
+				},
+				RelColumns: constraint.RefColumns,
+				Columns:    constraint.Keys,
+			})
+		}
+	}
+}
+
+func (table *Table) setPrimaryKeyNotNull(constraints []*ast.CreateTableConstraint) {
+	for _, constraint := range constraints {
+		if !constraint.Primary {
+			continue
+		}
+		for _, col := range table.Columns {
+			if slices.Contains(constraint.Keys, col.Name) {
+				col.IsNotNull = true
+			}
+		}
+	}
+}
+
+func (table *Table) dropConstraint(name string) {
+	table.Indexes = slices.DeleteFunc(table.Indexes, func(idx *Index) bool {
+		return idx.ConstraintName == name
+	})
+	if table.Constraints != nil {
+		table.Constraints.ForeignKeys = slices.DeleteFunc(table.Constraints.ForeignKeys, func(fk *ForeginKeyConstraint) bool {
+			return fk.ConstraintName == name
+		})
+	}
+}
+
+func (table *Table) setColumnDefault(cmd *ast.AlterTableCmd) error {
+	index, err := table.isExistColumn(cmd)
+	if err != nil {
+		return err
+	}
+	if index >= 0 {
+		table.Columns[index].HasDefault = cmd.Def.HasDefault
+		table.Columns[index].DefaultExpr = cmd.Def.DefaultExpr
+	}
+	return nil
+}
+
+func (c *Catalog) defaultedSchema(name string) string {
+	if name == "" {
+		return c.DefaultSchema
+	}
+	return name
+}
+
+func (c *Catalog) refersTo(fk *ForeginKeyConstraint, table *Table) bool {
+	return fk.Rel.Name == table.Rel.Name && c.defaultedSchema(fk.Rel.Schema) == c.defaultedSchema(table.Rel.Schema)
+}
+
+func (c *Catalog) dropColumnReferences(table *Table, column string) {
+	table.Indexes = slices.DeleteFunc(table.Indexes, func(idx *Index) bool {
+		return slices.ContainsFunc(idx.Elems, func(elem *IndexElem) bool { return elem.Name == column })
+	})
+	for _, schema := range c.Schemas {
+		for _, t := range schema.Tables {
+			if t.Constraints == nil {
+				continue
+			}
+			t.Constraints.ForeignKeys = slices.DeleteFunc(t.Constraints.ForeignKeys, func(fk *ForeginKeyConstraint) bool {
+				return (t == table && slices.Contains(fk.Columns, column)) ||
+					(c.refersTo(fk, table) && slices.Contains(fk.RelColumns, column))
+			})
+		}
+	}
+}
+
+func (c *Catalog) renameColumnReferences(table *Table, oldName, newName string) {
+	rename := func(names []string) {
+		for i := range names {
+			if names[i] == oldName {
+				names[i] = newName
+			}
+		}
+	}
+	for _, idx := range table.Indexes {
+		for _, elem := range idx.Elems {
+			if elem.Name == oldName {
+				elem.Name = newName
+			}
+		}
+	}
+	for _, schema := range c.Schemas {
+		for _, t := range schema.Tables {
+			if t.Constraints == nil {
+				continue
+			}
+			for _, fk := range t.Constraints.ForeignKeys {
+				if t == table {
+					rename(fk.Columns)
+				}
+				if c.refersTo(fk, table) {
+					rename(fk.RelColumns)
+				}
+			}
+		}
+	}
+}
+
+func (c *Catalog) dropIndex(stmt *ast.DropIndexStmt) error {
+	for _, name := range stmt.Indexes {
+		ns := c.defaultedSchema(name.Schema)
+		for _, schema := range c.Schemas {
+			if schema.Name != ns {
+				continue
+			}
+			for _, table := range schema.Tables {
+				table.Indexes = slices.DeleteFunc(table.Indexes, func(idx *Index) bool {
+					return idx.Name == name.Name
+				})
+			}
+		}
+	}
 	return nil
 }
 
@@ -479,6 +607,7 @@ func (c *Catalog) renameColumn(stmt *ast.RenameColumnStmt) error {
 		return sqlerr.ColumnNotFound(tbl.Rel.Name, stmt.Col.Name)
 	}
 	tbl.Columns[idx].Name = *stmt.NewName
+	c.renameColumnReferences(tbl, stmt.Col.Name, *stmt.NewName)
 
 	if tbl.Columns[idx].linkedType {
 		name := fmt.Sprintf("%s_%s", tbl.Rel.Name, *stmt.NewName)

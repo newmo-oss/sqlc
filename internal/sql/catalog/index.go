@@ -6,6 +6,7 @@ import (
 
 type Index struct {
 	Name           string
+	ConstraintName string
 	Elems          []*IndexElem
 	IsUnique       bool
 	IsPrimary      bool
