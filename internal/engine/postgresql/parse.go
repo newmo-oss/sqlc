@@ -189,9 +189,6 @@ func (p *Parser) Parse(r io.Reader, filename string) ([]ast.Statement, error) {
 				StmtLen:      int(raw.StmtLen),
 			},
 		})
-
-		// discard comments not read in the statement
-		_ = dispatcher.SourceLocationWithComments(raw.StmtLocation + raw.StmtLen)
 	}
 	return stmts, nil
 }
