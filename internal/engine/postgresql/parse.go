@@ -423,10 +423,7 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 			IfNotExists: n.IfNotExists,
 		}
 
-		// search location by string and associate comments near it
-		if pos := dispatcher.FindLocationInStatement(raw, "CREATE TABLE"); pos >= 0 {
-			create.SourceLocation = dispatcher.SourceLocationWithComments(pos)
-		}
+		create.SourceLocation = dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw))
 
 		for _, node := range n.InhRelations {
 			switch item := node.Node.(type) {
@@ -578,23 +575,19 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 			Vals:     &ast.List{},
 		}
 
-		// search location by string and associate comments near it
-		if pos := dispatcher.FindLocationInStatement(raw, "CREATE TYPE"); pos >= 0 {
-			stmt.SourceLocation = dispatcher.SourceLocationWithComments(pos)
-		}
+		stmt.SourceLocation = dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw))
 
-		for _, val := range n.Vals {
+		valLocations := dispatcher.StringLiteralLocations(raw)
+		for i, val := range n.Vals {
 			switch v := val.Node.(type) {
 			case *nodes.Node_String_:
-				val := v.String_.Sval
 				str := &ast.String{
-					Str: val,
+					Str: v.String_.Sval,
 				}
 				stmt.Vals.Items = append(stmt.Vals.Items, str)
 
-				// search location by string and associate comments near it
-				if pos := dispatcher.FindLocationInStatement(raw, fmt.Sprintf("'%s'", val)); pos >= 0 {
-					str.SourceLocation = dispatcher.SourceLocationWithComments(pos)
+				if i < len(valLocations) {
+					str.SourceLocation = dispatcher.SourceLocationWithComments(valLocations[i])
 				}
 			}
 		}
@@ -644,16 +637,11 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 		return stmt, nil
 
 	case *nodes.Node_CreateSchemaStmt:
-		var location *ast.SourceLocation
-		if pos := dispatcher.FindLocationInStatement(raw, "CREATE SCHEMA"); pos >= 0 {
-			location = dispatcher.SourceLocationWithComments(pos)
-		}
-
 		n := inner.CreateSchemaStmt
 		return &ast.CreateSchemaStmt{
 			Name:           makeString(n.Schemaname),
 			IfNotExists:    n.IfNotExists,
-			SourceLocation: location,
+			SourceLocation: dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw)),
 		}, nil
 
 	case *nodes.Node_DropStmt:
@@ -773,10 +761,7 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 	case *nodes.Node_IndexStmt:
 		indexStmt := convertIndexStmt(inner.IndexStmt)
 
-		// search location by string and associate comments near it
-		if pos := dispatcher.FindLocationInStatement(raw, "CREATE "); pos >= 0 {
-			indexStmt.SourceLocation = dispatcher.SourceLocationWithComments(pos)
-		}
+		indexStmt.SourceLocation = dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw))
 		return indexStmt, nil
 
 	default:
