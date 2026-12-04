@@ -2,19 +2,32 @@ package postgresql
 
 import (
 	"bytes"
-	"slices"
+	"sort"
 	"strings"
 
 	nodes "github.com/pganalyze/pg_query_go/v6"
-	"github.com/sqlc-dev/sqlc/internal/source"
 	"github.com/sqlc-dev/sqlc/internal/sql/ast"
 )
 
+// CommentsDispatcher attaches comments to source elements using the rules of
+// protobuf SourceCodeInfo. A comment on the same line after a token is the
+// trailing comment of the element that owns that token. Comments on their own
+// lines belong to the next token: the paragraph directly above it is leading
+// and earlier paragraphs are detached.
 type CommentsDispatcher struct {
-	curGroup  int
-	groups    []*CommentGroup
 	contents  string
 	locations *SourceLocations
+	// tokens holds every scanned token except comments.
+	tokens []*nodes.ScanToken
+	// leading is keyed by the index in tokens of the token the comments precede.
+	leading map[int]leadingComments
+	// trailing is keyed by the index in tokens of the token the comment follows.
+	trailing map[int]string
+}
+
+type leadingComments struct {
+	detached []string
+	leading  string
 }
 
 func (d *CommentsDispatcher) Contents(loc, len int) string {
@@ -33,88 +46,53 @@ func (d *CommentsDispatcher) FindLocationInStatement(stmt *nodes.RawStmt, str st
 func (d *CommentsDispatcher) SourceLocationWithComments(offset int32) *ast.SourceLocation {
 	loc := d.locations.GetSourceLocation(offset)
 
-	var trailingComment string
-	if group := d.lineCommentGroups(offset); group != nil {
-		var comments []string
-		for _, c := range group.Comments {
-			comments = append(comments, c.Text)
-		}
-		trailingComment = strings.Join(comments, "\n")
+	first := sort.Search(len(d.tokens), func(i int) bool { return d.tokens[i].End > offset })
+	if first == len(d.tokens) {
+		return loc
 	}
 
-	var leadingComments []string
-	for _, group := range d.leadingCommentGroups(offset) {
-		var comments []string
-		for _, c := range group.Comments {
-			comments = append(comments, c.Text)
-		}
-		leadingComments = append(leadingComments, strings.Join(comments, "\n"))
+	if c, ok := d.leading[first]; ok {
+		loc.LeadingComments = c.leading
+		loc.LeadingDetachedComments = c.detached
 	}
-
-	if len(leadingComments) != 0 {
-		loc.LeadingComments = leadingComments[len(leadingComments)-1]
-		loc.LeadingDetachedComments = leadingComments[0 : len(leadingComments)-1]
-	}
-	loc.TrailingComments = trailingComment
+	loc.TrailingComments = d.trailingComment(first)
 
 	return loc
 }
 
-func (d *CommentsDispatcher) leadingCommentGroups(offset int32) []*CommentGroup {
-	var count int
-	for _, group := range d.groups[d.curGroup:] {
-		if offset >= group.End() {
-			count++
+// trailingComment returns the first same-line comment that follows a token
+// owned by the element starting at tokens[first]. An element owns the tokens
+// outside any parentheses it opens, plus the parentheses themselves, up to its
+// own terminating "," or ";" or the unmatched ")" of the enclosing list.
+func (d *CommentsDispatcher) trailingComment(first int) string {
+	depth := 0
+	for i := first; i < len(d.tokens); i++ {
+		outer := depth
+		switch d.tokens[i].Token {
+		case nodes.Token_ASCII_40:
+			depth++
+		case nodes.Token_ASCII_41:
+			depth--
+			if depth < 0 {
+				return ""
+			}
+		}
+		if outer == 0 || depth == 0 {
+			if text, ok := d.trailing[i]; ok {
+				return text
+			}
+			if depth == 0 && (d.tokens[i].Token == nodes.Token_ASCII_44 || d.tokens[i].Token == nodes.Token_ASCII_59) {
+				return ""
+			}
 		}
 	}
-
-	groups := d.groups[d.curGroup : d.curGroup+count]
-	d.curGroup += count
-
-	return groups
-}
-
-func (d *CommentsDispatcher) lineCommentGroups(offset int32) *CommentGroup {
-	lineNo, _ := d.locations.GetPosition(offset)
-	pos := slices.IndexFunc(d.groups[d.curGroup:], func(g *CommentGroup) bool {
-		lineNo2, _ := d.locations.GetPosition(g.Start())
-		return lineNo == lineNo2
-	})
-	if pos < 0 {
-		return nil
-	}
-
-	group := d.groups[d.curGroup+pos]
-	d.groups = slices.Delete(d.groups, d.curGroup+pos, d.curGroup+pos+1)
-
-	return group
+	return ""
 }
 
 type Comment struct {
 	Start int32
 	End   int32
 	Text  string
-}
-
-type CommentGroup struct {
-	Comments []*Comment
-}
-
-func (g *CommentGroup) Start() int32 {
-	if len(g.Comments) == 0 {
-		return 0
-	}
-
-	return g.Comments[0].Start
-}
-
-func (g *CommentGroup) End() int32 {
-	n := len(g.Comments)
-	if n == 0 {
-		return 0
-	}
-
-	return g.Comments[n-1].End
 }
 
 func scanLines(data []byte, eof bool) (int, []byte, error) {
@@ -130,6 +108,26 @@ func scanLines(data []byte, eof bool) (int, []byte, error) {
 	return 0, nil, nil
 }
 
+// commentText strips the comment delimiters. Continuation lines of a block
+// comment lose their indentation and one leading "*", like protoc does.
+func commentText(raw string) string {
+	if strings.HasPrefix(raw, "--") {
+		return strings.TrimRight(raw[2:], "\r\n")
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(raw, "/*"), "*/")
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	for i := 1; i < len(lines); i++ {
+		lines[i] = strings.TrimPrefix(strings.TrimLeft(lines[i], " \t"), "*")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// hasBlankLine reports whether s spans more than one line break, which means
+// at least one empty line lies between the text before and after it.
+func hasBlankLine(s string) bool {
+	return strings.Count(s, "\n") >= 2
+}
+
 func newCommentDispatcher(contents string, locations *SourceLocations) (*CommentsDispatcher, error) {
 	result, err := ParseScan(contents)
 	if err != nil {
@@ -137,56 +135,67 @@ func newCommentDispatcher(contents string, locations *SourceLocations) (*Comment
 		return nil, pErr
 	}
 
-	var commentGroups []*CommentGroup
-	var comments []*Comment
+	d := &CommentsDispatcher{
+		contents:  contents,
+		locations: locations,
+		leading:   map[int]leadingComments{},
+		trailing:  map[int]string{},
+	}
+
+	// paragraphs are runs of own-line comments without an empty line between them.
+	var paragraphs [][]*Comment
 	for _, token := range result.Tokens {
 		switch token.Token {
 		case nodes.Token_SQL_COMMENT, nodes.Token_C_COMMENT:
-			syntax := source.CommentSyntax{
-				Dash:      true,
-				Hash:      true,
-				SlashStar: true,
-			}
-			texts, err := source.CleanedComments(string(contents[token.Start:token.End]), syntax)
-			if err != nil {
-				return nil, err
-			}
+			raw := contents[token.Start:token.End]
 			c := &Comment{
 				Start: token.Start,
-				End:   token.End,
-				Text:  strings.Join(texts, ""),
+				End:   token.Start + int32(len(strings.TrimRight(raw, "\r\n"))),
+				Text:  commentText(raw),
 			}
 
-			if len(comments) != 0 {
-				lastComment := comments[len(comments)-1]
-				// break the comment group if there is an empty line between comments.
-				if strings.Contains(string(contents[lastComment.End:c.Start]), "\n\n") {
-					commentGroups = append(commentGroups, &CommentGroup{
-						Comments: comments,
-					})
-					comments = nil
+			if n := len(d.tokens); n != 0 && !strings.Contains(contents[d.tokens[n-1].End:c.Start], "\n") {
+				// A block comment followed by more text on its line does not
+				// clearly belong to either neighbour.
+				rest, _, _ := strings.Cut(contents[c.End:], "\n")
+				if _, seen := d.trailing[n-1]; !seen && strings.TrimSpace(rest) == "" {
+					d.trailing[n-1] = c.Text
+				}
+				continue
+			}
+
+			if n := len(paragraphs); n != 0 {
+				last := paragraphs[n-1]
+				if !hasBlankLine(contents[last[len(last)-1].End:c.Start]) {
+					paragraphs[n-1] = append(last, c)
+					continue
 				}
 			}
-			comments = append(comments, c)
+			paragraphs = append(paragraphs, []*Comment{c})
 		default:
-			if len(comments) != 0 {
-				commentGroups = append(commentGroups, &CommentGroup{
-					Comments: comments,
-				})
-				comments = nil
+			if n := len(paragraphs); n != 0 {
+				var texts []string
+				for _, p := range paragraphs {
+					var lines []string
+					for _, c := range p {
+						lines = append(lines, c.Text)
+					}
+					texts = append(texts, strings.Join(lines, "\n"))
+				}
+				last := paragraphs[n-1]
+				var lc leadingComments
+				if hasBlankLine(contents[last[len(last)-1].End:token.Start]) {
+					lc.detached = texts
+				} else {
+					lc.detached = texts[:n-1]
+					lc.leading = texts[n-1]
+				}
+				d.leading[len(d.tokens)] = lc
+				paragraphs = nil
 			}
+			d.tokens = append(d.tokens, token)
 		}
 	}
 
-	if len(comments) != 0 {
-		commentGroups = append(commentGroups, &CommentGroup{
-			Comments: comments,
-		})
-	}
-
-	return &CommentsDispatcher{
-		groups:    commentGroups,
-		contents:  contents,
-		locations: locations,
-	}, nil
+	return d, nil
 }

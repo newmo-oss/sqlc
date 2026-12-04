@@ -302,7 +302,7 @@ func TestUpdate(t *testing.T) {
 							Filename: "test", StartLine: 6, StartColumn: 3,
 							LeadingDetachedComments: []string{" foo's leading detached comment\n comment2"},
 							LeadingComments:         " foo's leading comment\n comment2",
-							TrailingComments:        " foo's trailing comment\n foo's definition ends",
+							TrailingComments:        " foo's trailing comment",
 						},
 					},
 				},
@@ -1043,6 +1043,118 @@ func TestUpdate(t *testing.T) {
 				t.Errorf("catalog mismatch:\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestCommentAttachment(t *testing.T) {
+	type loc struct {
+		leading  string
+		detached []string
+		trailing string
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want map[string]loc
+	}{
+		{
+			name: "trailing then leading of next column",
+			sql:  "CREATE TABLE users (\n  id int, -- trailing id\n  -- leading name\n  name text\n);\n",
+			want: map[string]loc{
+				"users":      {},
+				"users.id":   {trailing: " trailing id"},
+				"users.name": {leading: " leading name"},
+			},
+		},
+		{
+			name: "trailing of previous table does not join next table leading",
+			sql:  "CREATE TABLE t (\n  id int\n); -- t note\n-- users doc\nCREATE TABLE u (id int);\n",
+			want: map[string]loc{
+				"t":    {trailing: " t note"},
+				"t.id": {},
+				"u":    {leading: " users doc"},
+				"u.id": {},
+			},
+		},
+		{
+			name: "block comment leading and line comment trailing",
+			sql:  "CREATE TABLE users (\n  /* 主キー */ id int, -- 識別子\n  name text\n);\n",
+			want: map[string]loc{
+				"users":      {},
+				"users.id":   {leading: " 主キー ", trailing: " 識別子"},
+				"users.name": {},
+			},
+		},
+		{
+			name: "trailing after a column definition spanning two lines",
+			sql:  "CREATE TABLE users (\n  id int\n    NOT NULL, -- x\n  name text\n);\n",
+			want: map[string]loc{
+				"users":      {},
+				"users.id":   {trailing: " x"},
+				"users.name": {},
+			},
+		},
+		{
+			name: "multi-line block comments are kept",
+			sql:  "/*\n * Users table.\n * Holds accounts.\n */\nCREATE TABLE users (\n  /* the\n     id */\n  id int\n);\n",
+			want: map[string]loc{
+				"users":    {leading: "\n Users table.\n Holds accounts.\n"},
+				"users.id": {leading: " the\nid "},
+			},
+		},
+		{
+			name: "comment before a skipped statement does not leak to the next table",
+			sql:  "-- drop note\nDROP INDEX IF EXISTS idx;\nCREATE TABLE users (id int);\n",
+			want: map[string]loc{
+				"users":    {},
+				"users.id": {},
+			},
+		},
+		{
+			name: "comment separated by a blank line is detached",
+			sql:  "-- header\n\nCREATE TABLE users (id int);\n",
+			want: map[string]loc{
+				"users":    {detached: []string{" header"}},
+				"users.id": {},
+			},
+		},
+	} {
+		for _, eol := range []string{"\n", "\r\n"} {
+			name := tc.name
+			if eol != "\n" {
+				name += " (CRLF)"
+			}
+			sql := strings.ReplaceAll(tc.sql, "\n", eol)
+			t.Run(name, func(t *testing.T) {
+				stmts, err := NewParser().Parse(strings.NewReader(sql), "test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				c := newTestCatalog()
+				if err := c.Build(stmts); err != nil {
+					t.Fatal(err)
+				}
+
+				got := map[string]loc{}
+				for _, schema := range c.Schemas {
+					for _, table := range schema.Tables {
+						add := func(key string, l *catalog.SourceLocation) {
+							if l == nil {
+								return
+							}
+							got[key] = loc{l.LeadingComments, l.LeadingDetachedComments, l.TrailingComments}
+						}
+						add(table.Rel.Name, table.SourceLocation)
+						for _, col := range table.Columns {
+							add(table.Rel.Name+"."+col.Name, col.SourceLocation)
+						}
+					}
+				}
+				if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(loc{}), cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("comments mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
 	}
 }
 
