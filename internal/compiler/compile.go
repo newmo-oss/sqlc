@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -38,12 +39,22 @@ func (c *Compiler) parseCatalog(schemas []string) error {
 			continue
 		}
 		contents := migrations.RemoveRollbackStatements(string(blob))
+		contents = migrations.RemovePsqlMetaCommands(contents)
 		c.schema = append(c.schema, contents)
+
+		// In database-only mode, we parse the schema to validate syntax
+		// but don't update the catalog - the database will be the source of truth
 		stmts, err := c.parser.Parse(strings.NewReader(contents), filename)
 		if err != nil {
 			merr.Add(filename, contents, 0, err)
 			continue
 		}
+
+		// Skip catalog updates in database-only mode
+		if c.databaseOnlyMode {
+			continue
+		}
+
 		for i := range stmts {
 			if err := c.catalog.Update(stmts[i], c); err != nil {
 				merr.Add(filename, contents, stmts[i].Pos(), err)
@@ -62,6 +73,15 @@ func (c *Compiler) parseCatalog(schemas []string) error {
 }
 
 func (c *Compiler) parseQueries(o opts.Parser) (*Result, error) {
+	ctx := context.Background()
+
+	// In database-only mode, initialize the database connection before parsing queries
+	if c.databaseOnlyMode && c.analyzer != nil {
+		if err := c.analyzer.EnsureConn(ctx, c.schema); err != nil {
+			return nil, fmt.Errorf("failed to initialize database connection: %w", err)
+		}
+	}
+
 	var q []*Query
 	merr := multierr.New()
 	set := map[string]struct{}{}
@@ -117,6 +137,7 @@ func (c *Compiler) parseQueries(o opts.Parser) (*Result, error) {
 	if len(q) == 0 {
 		return nil, fmt.Errorf("no queries contained in paths %s", strings.Join(c.conf.Queries, ","))
 	}
+
 	return &Result{
 		Catalog: c.catalog,
 		Queries: q,
