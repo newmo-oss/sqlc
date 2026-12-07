@@ -1397,6 +1397,197 @@ func TestSourceLocationOfStatements(t *testing.T) {
 	}
 }
 
+func TestCommentAttachment(t *testing.T) {
+	type loc struct {
+		leading  string
+		detached []string
+		trailing string
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want map[string]loc
+	}{
+		{
+			name: "trailing then leading of next column",
+			sql:  "CREATE TABLE users (\n  id int, -- trailing id\n  -- leading name\n  name text\n);\n",
+			want: map[string]loc{
+				"users":      {},
+				"users.id":   {trailing: " trailing id"},
+				"users.name": {leading: " leading name"},
+			},
+		},
+		{
+			name: "trailing of previous table does not join next table leading",
+			sql:  "CREATE TABLE t (\n  id int\n); -- t note\n-- users doc\nCREATE TABLE u (id int);\n",
+			want: map[string]loc{
+				"t":    {trailing: " t note"},
+				"t.id": {},
+				"u":    {leading: " users doc"},
+				"u.id": {},
+			},
+		},
+		{
+			name: "block comment leading and line comment trailing",
+			sql:  "CREATE TABLE users (\n  /* 主キー */ id int, -- 識別子\n  name text\n);\n",
+			want: map[string]loc{
+				"users":      {},
+				"users.id":   {leading: " 主キー ", trailing: " 識別子"},
+				"users.name": {},
+			},
+		},
+		{
+			name: "trailing after a column definition spanning two lines",
+			sql:  "CREATE TABLE users (\n  id int\n    NOT NULL, -- x\n  name text\n);\n",
+			want: map[string]loc{
+				"users":      {},
+				"users.id":   {trailing: " x"},
+				"users.name": {},
+			},
+		},
+		{
+			name: "multi-line block comments are kept",
+			sql:  "/*\n * Users table.\n * Holds accounts.\n */\nCREATE TABLE users (\n  /* the\n     id */\n  id int\n);\n",
+			want: map[string]loc{
+				"users":    {leading: "\n Users table.\n Holds accounts.\n"},
+				"users.id": {leading: " the\nid "},
+			},
+		},
+		{
+			name: "comment before a skipped statement does not leak to the next table",
+			sql:  "-- drop note\nDROP INDEX IF EXISTS idx;\nCREATE TABLE users (id int);\n",
+			want: map[string]loc{
+				"users":    {},
+				"users.id": {},
+			},
+		},
+		{
+			name: "protobuf example: trailing, leading and detached comments",
+			sql: "CREATE TABLE t (\n" +
+				"  foo int, -- Comment attached to foo.\n" +
+				"  -- Comment attached to bar.\n" +
+				"  bar int,\n" +
+				"\n" +
+				"  baz text,\n" +
+				"  -- Comment attached to baz.\n" +
+				"  -- Another line attached to baz.\n" +
+				"\n" +
+				"  -- Comment attached to moo.\n" +
+				"  --\n" +
+				"  -- Another line attached to moo.\n" +
+				"  moo float8,\n" +
+				"\n" +
+				"  -- Detached comment for corge. This is not leading or trailing comments\n" +
+				"  -- to moo or corge because there are blank lines separating it from\n" +
+				"  -- both.\n" +
+				"\n" +
+				"  -- Detached comment for corge paragraph 2.\n" +
+				"\n" +
+				"  corge text\n" +
+				");\n",
+			want: map[string]loc{
+				"t":       {},
+				"t.foo":   {trailing: " Comment attached to foo."},
+				"t.bar":   {leading: " Comment attached to bar."},
+				"t.baz":   {trailing: " Comment attached to baz.\n Another line attached to baz."},
+				"t.moo":   {leading: " Comment attached to moo.\n\n Another line attached to moo."},
+				"t.corge": {detached: []string{" Detached comment for corge. This is not leading or trailing comments\n to moo or corge because there are blank lines separating it from\n both.", " Detached comment for corge paragraph 2."}},
+			},
+		},
+		{
+			name: "comment lines after the last column are its trailing comment",
+			sql:  "CREATE TABLE t (\n  id int,\n  name varchar(10)\n  -- name note\n  -- name note 2\n);\n",
+			want: map[string]loc{
+				"t":      {},
+				"t.id":   {},
+				"t.name": {trailing: " name note\n name note 2"},
+			},
+		},
+		{
+			name: "comment lines after the last column and a blank line stay detached from it",
+			sql:  "CREATE TABLE t (\n  id int,\n  name text\n\n  -- orphan\n);\n",
+			want: map[string]loc{
+				"t":      {},
+				"t.id":   {},
+				"t.name": {},
+			},
+		},
+		{
+			name: "comment lines after a table followed by a blank line are its trailing comment",
+			sql:  "CREATE TABLE t (id int);\n-- t note\n-- t note 2\n\n-- u doc\nCREATE TABLE u (id int);\n",
+			want: map[string]loc{
+				"t":    {trailing: " t note\n t note 2"},
+				"t.id": {},
+				"u":    {leading: " u doc"},
+				"u.id": {},
+			},
+		},
+		{
+			name: "comment lines after a table followed directly by the next table lead it",
+			sql:  "CREATE TABLE t (id int);\n-- u doc\nCREATE TABLE u (id int);\n",
+			want: map[string]loc{
+				"t":    {},
+				"t.id": {},
+				"u":    {leading: " u doc"},
+				"u.id": {},
+			},
+		},
+		{
+			name: "comment lines after the last table up to the end of the file are its trailing comment",
+			sql:  "CREATE TABLE t (id int);\n-- t note\n",
+			want: map[string]loc{
+				"t":    {trailing: " t note"},
+				"t.id": {},
+			},
+		},
+		{
+			name: "comment separated by a blank line is detached",
+			sql:  "-- header\n\nCREATE TABLE users (id int);\n",
+			want: map[string]loc{
+				"users":    {detached: []string{" header"}},
+				"users.id": {},
+			},
+		},
+	} {
+		for _, eol := range []string{"\n", "\r\n"} {
+			name := tc.name
+			if eol != "\n" {
+				name += " (CRLF)"
+			}
+			sql := strings.ReplaceAll(tc.sql, "\n", eol)
+			t.Run(name, func(t *testing.T) {
+				stmts, err := NewParser().Parse(strings.NewReader(sql), "test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				c := newTestCatalog()
+				if err := c.Build(stmts); err != nil {
+					t.Fatal(err)
+				}
+
+				got := map[string]loc{}
+				for _, schema := range c.Schemas {
+					for _, table := range schema.Tables {
+						add := func(key string, l *catalog.SourceLocation) {
+							if l == nil {
+								return
+							}
+							got[key] = loc{l.LeadingComments, l.LeadingDetachedComments, l.TrailingComments}
+						}
+						add(table.Rel.Name, table.SourceLocation)
+						for _, col := range table.Columns {
+							add(table.Rel.Name+"."+col.Name, col.SourceLocation)
+						}
+					}
+				}
+				if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(loc{}), cmpopts.EquateEmpty()); diff != "" {
+					t.Errorf("comments mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
+
 func TestUpdateErrors(t *testing.T) {
 	p := NewParser()
 	for i, tc := range []struct {
