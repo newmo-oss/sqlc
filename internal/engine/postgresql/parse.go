@@ -371,6 +371,23 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 				at.Cmds.Items = append(at.Cmds.Items, item)
 			}
 		}
+		// A comment above "ALTER TABLE t ADD ..." documents what the statement adds,
+		// but by position it leads the ALTER keyword, not the added element.
+		if len(n.Cmds) == 1 && len(at.Cmds.Items) == 1 {
+			item := at.Cmds.Items[0].(*ast.AlterTableCmd)
+			var loc *ast.SourceLocation
+			switch {
+			case item.Subtype == ast.AT_AddColumn && item.Def != nil:
+				loc = item.Def.SourceLocation
+			case item.Subtype == ast.AT_AddConstraint && len(item.Constraints) == 1:
+				loc = item.Constraints[0].SourceLocation
+			}
+			if loc != nil && loc.LeadingComments == "" && len(loc.LeadingDetachedComments) == 0 {
+				stmtLoc := dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw))
+				loc.LeadingComments = stmtLoc.LeadingComments
+				loc.LeadingDetachedComments = stmtLoc.LeadingDetachedComments
+			}
+		}
 		return at, nil
 
 	case *nodes.Node_CommentStmt:
