@@ -189,9 +189,6 @@ func (p *Parser) Parse(r io.Reader, filename string) ([]ast.Statement, error) {
 				StmtLen:      int(raw.StmtLen),
 			},
 		})
-
-		// discard comments not read in the statement
-		_ = dispatcher.SourceLocationWithComments(raw.StmtLocation + raw.StmtLen)
 	}
 	return stmts, nil
 }
@@ -291,18 +288,13 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 						return nil, fmt.Errorf("expected alter table definition to be a ColumnDef")
 					}
 
-					rel, err := parseRelationFromNodes(d.ColumnDef.TypeName.Names)
+					colDef, constraints, err := convertColumnWithConstraints(d.ColumnDef, false, dispatcher, dialect)
 					if err != nil {
 						return nil, err
 					}
 					item.Subtype = ast.AT_AddColumn
-					item.Def = &ast.ColumnDef{
-						Colname:   d.ColumnDef.Colname,
-						TypeName:  rel.TypeName(),
-						IsNotNull: isNotNull(d.ColumnDef),
-						IsArray:   isArray(d.ColumnDef.TypeName),
-						ArrayDims: len(d.ColumnDef.TypeName.ArrayBounds),
-					}
+					item.Def = colDef
+					item.Constraints = constraints
 
 				case nodes.AlterTableType_AT_AlterColumnType:
 					d, ok := altercmd.Def.Node.(*nodes.Node_ColumnDef)
@@ -317,14 +309,14 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 					} else {
 						return nil, fmt.Errorf("unknown name for alter column type")
 					}
-					rel, err := parseRelationFromNodes(d.ColumnDef.TypeName.Names)
+					typeName, err := convertColumnTypeName(d.ColumnDef)
 					if err != nil {
 						return nil, err
 					}
 					item.Subtype = ast.AT_AlterColumnType
 					item.Def = &ast.ColumnDef{
 						Colname:   col,
-						TypeName:  rel.TypeName(),
+						TypeName:  typeName,
 						IsNotNull: isNotNull(d.ColumnDef),
 						IsArray:   isArray(d.ColumnDef.TypeName),
 						ArrayDims: len(d.ColumnDef.TypeName.ArrayBounds),
@@ -339,11 +331,61 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 				case nodes.AlterTableType_AT_SetNotNull:
 					item.Subtype = ast.AT_SetNotNull
 
+				case nodes.AlterTableType_AT_AddConstraint:
+					d, ok := altercmd.Def.Node.(*nodes.Node_Constraint)
+					if !ok {
+						return nil, fmt.Errorf("expected alter table definition to be a Constraint")
+					}
+					switch d.Constraint.Contype {
+					case nodes.ConstrType_CONSTR_PRIMARY, nodes.ConstrType_CONSTR_UNIQUE:
+						// the keys come from an existing index, which the catalog cannot resolve
+						if d.Constraint.Indexname != "" {
+							continue
+						}
+					case nodes.ConstrType_CONSTR_FOREIGN:
+					default:
+						continue
+					}
+					item.Subtype = ast.AT_AddConstraint
+					item.Constraints = []*ast.CreateTableConstraint{convertTableConstraint(d.Constraint, dispatcher)}
+
+				case nodes.AlterTableType_AT_DropConstraint:
+					item.Subtype = ast.AT_DropConstraint
+
+				case nodes.AlterTableType_AT_ColumnDefault:
+					item.Subtype = ast.AT_ColumnDefault
+					item.Def = &ast.ColumnDef{Colname: altercmd.Name}
+					if altercmd.Def != nil {
+						item.Def.HasDefault = true
+						expr, err := deparseExpr(altercmd.Def)
+						if err != nil {
+							return nil, fmt.Errorf("deparse default of column %s: %w", altercmd.Name, err)
+						}
+						item.Def.DefaultExpr = expr
+					}
+
 				default:
 					continue
 				}
 
 				at.Cmds.Items = append(at.Cmds.Items, item)
+			}
+		}
+		// A comment above "ALTER TABLE t ADD ..." documents what the statement adds,
+		// but by position it leads the ALTER keyword, not the added element.
+		if len(n.Cmds) == 1 && len(at.Cmds.Items) == 1 {
+			item := at.Cmds.Items[0].(*ast.AlterTableCmd)
+			var loc *ast.SourceLocation
+			switch {
+			case item.Subtype == ast.AT_AddColumn && item.Def != nil:
+				loc = item.Def.SourceLocation
+			case item.Subtype == ast.AT_AddConstraint && len(item.Constraints) == 1:
+				loc = item.Constraints[0].SourceLocation
+			}
+			if loc != nil && loc.LeadingComments == "" && len(loc.LeadingDetachedComments) == 0 {
+				stmtLoc := dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw))
+				loc.LeadingComments = stmtLoc.LeadingComments
+				loc.LeadingDetachedComments = stmtLoc.LeadingDetachedComments
 			}
 		}
 		return at, nil
@@ -423,10 +465,7 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 			IfNotExists: n.IfNotExists,
 		}
 
-		// search location by string and associate comments near it
-		if pos := dispatcher.FindLocationInStatement(raw, "CREATE TABLE"); pos >= 0 {
-			create.SourceLocation = dispatcher.SourceLocationWithComments(pos)
-		}
+		create.SourceLocation = dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw))
 
 		for _, node := range n.InhRelations {
 			switch item := node.Node.(type) {
@@ -460,105 +499,16 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 		for _, elt := range n.TableElts {
 			switch item := elt.Node.(type) {
 			case *nodes.Node_Constraint:
-				var keys []string
-				for _, key := range item.Constraint.Keys {
-					// FIXME: Possible nil pointer dereference
-					keys = append(keys, key.Node.(*nodes.Node_String_).String_.Sval)
-				}
-
-				constraint := &ast.CreateTableConstraint{
-					Keys:           keys,
-					SourceLocation: dispatcher.SourceLocationWithComments(item.Constraint.Location),
-				}
-
-				switch item.Constraint.Contype {
-				case nodes.ConstrType_CONSTR_PRIMARY:
-					constraint.Primary = true
-				case nodes.ConstrType_CONSTR_UNIQUE:
-					constraint.Unique = true
-				case nodes.ConstrType_CONSTR_FOREIGN:
-					var reftable string
-					if item.Constraint.Pktable != nil {
-						reftable = item.Constraint.Pktable.Relname
-					}
-
-					constraint.ForeignKey = true
-					constraint.RefTable = reftable
-					constraint.RefColumns = stringSliceFromNodes(item.Constraint.PkAttrs)
-					constraint.Keys = stringSliceFromNodes(item.Constraint.FkAttrs)
-				}
-				constraints = append(constraints, constraint)
+				constraints = append(constraints, convertTableConstraint(item.Constraint, dispatcher))
 
 			case *nodes.Node_ColumnDef:
-				rel, err := parseRelationFromNodes(item.ColumnDef.TypeName.Names)
+				_, isPrimary := primaryKeyNames[item.ColumnDef.Colname]
+				colDef, colConstraints, err := convertColumnWithConstraints(item.ColumnDef, isPrimary, dispatcher, dialect)
 				if err != nil {
 					return nil, err
 				}
-
-				var isGenerated bool
-				var hasDefault bool
-				var generateExpr string
-				var defaultExpr string
-				for _, con := range item.ColumnDef.Constraints {
-					if nodeConstraint, ok := con.Node.(*nodes.Node_Constraint); ok {
-						constraint := &ast.CreateTableConstraint{
-							Keys: []string{item.ColumnDef.Colname},
-						}
-
-						var rawExprStr string
-						if nodeConstraint.Constraint.RawExpr != nil {
-							rawExprStr = ast.Format(convertNode(nodeConstraint.Constraint.RawExpr), dialect)
-						}
-
-						switch nodeConstraint.Constraint.Contype {
-						case nodes.ConstrType_CONSTR_PRIMARY:
-							constraint.Primary = true
-						case nodes.ConstrType_CONSTR_UNIQUE:
-							constraint.Unique = true
-						case nodes.ConstrType_CONSTR_GENERATED:
-							isGenerated = true
-							generateExpr = rawExprStr
-						case nodes.ConstrType_CONSTR_DEFAULT:
-							hasDefault = true
-							defaultExpr = rawExprStr
-						case nodes.ConstrType_CONSTR_FOREIGN:
-							var reftable string
-							if nodeConstraint.Constraint.Pktable != nil {
-								reftable = nodeConstraint.Constraint.Pktable.Relname
-							}
-
-							constraint.ForeignKey = true
-							constraint.RefTable = reftable
-							constraint.RefColumns = stringSliceFromNodes(nodeConstraint.Constraint.PkAttrs)
-						}
-						constraints = append(constraints, constraint)
-					}
-				}
-
-				typeName := convertTypeName(item.ColumnDef.TypeName)
-				if typeName == nil {
-					typeName = rel.TypeName()
-				} else {
-					relTypeName := rel.TypeName()
-					typeName.Catalog = relTypeName.Catalog
-					typeName.Schema = relTypeName.Schema
-					typeName.Name = relTypeName.Name
-				}
-
-				_, isPrimary := primaryKeyNames[item.ColumnDef.Colname]
-				create.Cols = append(create.Cols, &ast.ColumnDef{
-					Colname:        item.ColumnDef.Colname,
-					TypeName:       typeName,
-					IsNotNull:      isNotNull(item.ColumnDef) || isPrimary,
-					IsArray:        isArray(item.ColumnDef.TypeName),
-					ArrayDims:      len(item.ColumnDef.TypeName.ArrayBounds),
-					PrimaryKey:     isPrimary,
-					IsGenerated:    isGenerated,
-					HasDefault:     hasDefault,
-					GenerateExpr:   generateExpr,
-					DefaultExpr:    defaultExpr,
-					SourceLocation: dispatcher.SourceLocationWithComments(item.ColumnDef.Location),
-				})
+				constraints = append(constraints, colConstraints...)
+				create.Cols = append(create.Cols, colDef)
 			}
 		}
 
@@ -578,23 +528,19 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 			Vals:     &ast.List{},
 		}
 
-		// search location by string and associate comments near it
-		if pos := dispatcher.FindLocationInStatement(raw, "CREATE TYPE"); pos >= 0 {
-			stmt.SourceLocation = dispatcher.SourceLocationWithComments(pos)
-		}
+		stmt.SourceLocation = dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw))
 
-		for _, val := range n.Vals {
+		valLocations := dispatcher.StringLiteralLocations(raw)
+		for i, val := range n.Vals {
 			switch v := val.Node.(type) {
 			case *nodes.Node_String_:
-				val := v.String_.Sval
 				str := &ast.String{
-					Str: val,
+					Str: v.String_.Sval,
 				}
 				stmt.Vals.Items = append(stmt.Vals.Items, str)
 
-				// search location by string and associate comments near it
-				if pos := dispatcher.FindLocationInStatement(raw, fmt.Sprintf("'%s'", val)); pos >= 0 {
-					str.SourceLocation = dispatcher.SourceLocationWithComments(pos)
+				if i < len(valLocations) {
+					str.SourceLocation = dispatcher.SourceLocationWithComments(valLocations[i])
 				}
 			}
 		}
@@ -644,16 +590,11 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 		return stmt, nil
 
 	case *nodes.Node_CreateSchemaStmt:
-		var location *ast.SourceLocation
-		if pos := dispatcher.FindLocationInStatement(raw, "CREATE SCHEMA"); pos >= 0 {
-			location = dispatcher.SourceLocationWithComments(pos)
-		}
-
 		n := inner.CreateSchemaStmt
 		return &ast.CreateSchemaStmt{
 			Name:           makeString(n.Schemaname),
 			IfNotExists:    n.IfNotExists,
-			SourceLocation: location,
+			SourceLocation: dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw)),
 		}, nil
 
 	case *nodes.Node_DropStmt:
@@ -691,6 +632,19 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 					Args:    args,
 					HasArgs: !owa.ArgsUnspecified,
 				})
+			}
+			return drop, nil
+
+		case nodes.ObjectType_OBJECT_INDEX:
+			drop := &ast.DropIndexStmt{
+				IfExists: n.MissingOk,
+			}
+			for _, obj := range n.Objects {
+				name, err := parseRelation(obj)
+				if err != nil {
+					return nil, fmt.Errorf("nodes.DropStmt: INDEX: %w", err)
+				}
+				drop.Indexes = append(drop.Indexes, name.TableName())
 			}
 			return drop, nil
 
@@ -773,13 +727,116 @@ func translate(raw *nodes.RawStmt, dispatcher *CommentsDispatcher, dialect forma
 	case *nodes.Node_IndexStmt:
 		indexStmt := convertIndexStmt(inner.IndexStmt)
 
-		// search location by string and associate comments near it
-		if pos := dispatcher.FindLocationInStatement(raw, "CREATE "); pos >= 0 {
-			indexStmt.SourceLocation = dispatcher.SourceLocationWithComments(pos)
-		}
+		indexStmt.SourceLocation = dispatcher.SourceLocationWithComments(dispatcher.StatementStart(raw))
 		return indexStmt, nil
 
 	default:
 		return convert(node)
 	}
+}
+
+func convertColumnTypeName(col *nodes.ColumnDef) (*ast.TypeName, error) {
+	rel, err := parseRelationFromNodes(col.TypeName.Names)
+	if err != nil {
+		return nil, err
+	}
+	typeName := convertTypeName(col.TypeName)
+	relTypeName := rel.TypeName()
+	typeName.Catalog = relTypeName.Catalog
+	typeName.Schema = relTypeName.Schema
+	typeName.Name = relTypeName.Name
+	return typeName, nil
+}
+
+func convertColumnWithConstraints(col *nodes.ColumnDef, isPrimary bool, dispatcher *CommentsDispatcher, dialect format.Dialect) (*ast.ColumnDef, []*ast.CreateTableConstraint, error) {
+	var constraints []*ast.CreateTableConstraint
+	var isGenerated bool
+	var hasDefault bool
+	var generateExpr string
+	var defaultExpr string
+	for _, con := range col.Constraints {
+		if nodeConstraint, ok := con.Node.(*nodes.Node_Constraint); ok {
+			constraint := &ast.CreateTableConstraint{
+				Name: nodeConstraint.Constraint.Conname,
+				Keys: []string{col.Colname},
+			}
+
+			var rawExprStr string
+			if nodeConstraint.Constraint.RawExpr != nil {
+				var err error
+				rawExprStr, err = deparseExpr(nodeConstraint.Constraint.RawExpr)
+				if err != nil {
+					return nil, nil, fmt.Errorf("deparse expression of column %s: %w", col.Colname, err)
+				}
+			}
+
+			switch nodeConstraint.Constraint.Contype {
+			case nodes.ConstrType_CONSTR_PRIMARY:
+				constraint.Primary = true
+			case nodes.ConstrType_CONSTR_UNIQUE:
+				constraint.Unique = true
+			case nodes.ConstrType_CONSTR_GENERATED:
+				isGenerated = true
+				generateExpr = rawExprStr
+			case nodes.ConstrType_CONSTR_DEFAULT:
+				hasDefault = true
+				defaultExpr = rawExprStr
+			case nodes.ConstrType_CONSTR_FOREIGN:
+				var reftable string
+				if nodeConstraint.Constraint.Pktable != nil {
+					reftable = nodeConstraint.Constraint.Pktable.Relname
+				}
+
+				constraint.ForeignKey = true
+				constraint.RefTable = reftable
+				constraint.RefColumns = stringSliceFromNodes(nodeConstraint.Constraint.PkAttrs)
+			}
+			constraints = append(constraints, constraint)
+		}
+	}
+
+	typeName, err := convertColumnTypeName(col)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return &ast.ColumnDef{
+		Colname:        col.Colname,
+		TypeName:       typeName,
+		IsNotNull:      isNotNull(col) || isPrimary,
+		IsArray:        isArray(col.TypeName),
+		ArrayDims:      len(col.TypeName.ArrayBounds),
+		PrimaryKey:     isPrimary,
+		IsGenerated:    isGenerated,
+		HasDefault:     hasDefault,
+		GenerateExpr:   generateExpr,
+		DefaultExpr:    defaultExpr,
+		SourceLocation: dispatcher.SourceLocationWithComments(col.Location),
+	}, constraints, nil
+}
+
+func convertTableConstraint(c *nodes.Constraint, dispatcher *CommentsDispatcher) *ast.CreateTableConstraint {
+	constraint := &ast.CreateTableConstraint{
+		Name:           c.Conname,
+		Keys:           stringSliceFromNodes(c.Keys),
+		SourceLocation: dispatcher.SourceLocationWithComments(c.Location),
+	}
+
+	switch c.Contype {
+	case nodes.ConstrType_CONSTR_PRIMARY:
+		constraint.Primary = true
+	case nodes.ConstrType_CONSTR_UNIQUE:
+		constraint.Unique = true
+	case nodes.ConstrType_CONSTR_FOREIGN:
+		var reftable string
+		if c.Pktable != nil {
+			reftable = c.Pktable.Relname
+		}
+
+		constraint.ForeignKey = true
+		constraint.RefTable = reftable
+		constraint.RefColumns = stringSliceFromNodes(c.PkAttrs)
+		constraint.Keys = stringSliceFromNodes(c.FkAttrs)
+	}
+	return constraint
 }
