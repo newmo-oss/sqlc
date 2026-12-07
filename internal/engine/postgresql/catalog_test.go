@@ -1240,6 +1240,163 @@ func TestColumnExprDeparse(t *testing.T) {
 	}
 }
 
+func collectSourceLocations(c *catalog.Catalog) map[string]*catalog.SourceLocation {
+	locs := map[string]*catalog.SourceLocation{}
+	for _, s := range c.Schemas {
+		if s.Name != "main" && s.Name != "pg_catalog" && s.Name != "information_schema" {
+			locs["schema "+s.Name] = s.SourceLocation
+		}
+		if s.Name == "pg_catalog" || s.Name == "information_schema" {
+			continue
+		}
+		for _, tbl := range s.Tables {
+			locs["table "+tbl.Rel.Name] = tbl.SourceLocation
+			for _, col := range tbl.Columns {
+				locs["column "+tbl.Rel.Name+"."+col.Name] = col.SourceLocation
+			}
+			for _, idx := range tbl.Indexes {
+				locs["index "+idx.Name] = idx.SourceLocation
+			}
+		}
+		for _, typ := range s.Types {
+			if enum, ok := typ.(*catalog.Enum); ok {
+				locs["enum "+enum.Name] = enum.SourceLocation
+				for _, v := range enum.EnumVals {
+					locs["enum value "+enum.Name+"."+v.Val] = v.SourceLocation
+				}
+			}
+		}
+	}
+	return locs
+}
+
+func TestSourceLocationOfStatements(t *testing.T) {
+	p := NewParser()
+
+	loc := func(line, col int, leading string, detached ...string) *catalog.SourceLocation {
+		return &catalog.SourceLocation{
+			Filename: "test", StartLine: line, StartColumn: col,
+			LeadingComments: leading, LeadingDetachedComments: detached,
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want map[string]*catalog.SourceLocation
+	}{
+		{
+			name: "lowercase create table",
+			sql:  "-- users doc\ncreate table users (\n  id int\n);\n",
+			want: map[string]*catalog.SourceLocation{
+				"table users":     loc(1, 0, " users doc"),
+				"column users.id": loc(2, 2, ""),
+			},
+		},
+		{
+			name: "lowercase create type",
+			sql:  "-- status doc\ncreate type status as enum (\n  -- a doc\n  'a',\n  -- b doc\n  'b'\n);\n",
+			want: map[string]*catalog.SourceLocation{
+				"enum status":         loc(1, 0, " status doc"),
+				"enum value status.a": loc(3, 2, " a doc"),
+				"enum value status.b": loc(5, 2, " b doc"),
+			},
+		},
+		{
+			name: "lowercase create index",
+			sql:  "CREATE TABLE t (id int);\n-- idx doc\ncreate index t_id_idx on t (id);\n",
+			want: map[string]*catalog.SourceLocation{
+				"table t":        loc(0, 0, ""),
+				"column t.id":    loc(0, 16, ""),
+				"index t_id_idx": loc(2, 0, " idx doc"),
+			},
+		},
+		{
+			name: "lowercase create schema",
+			sql:  "-- app doc\ncreate schema app;\n",
+			want: map[string]*catalog.SourceLocation{
+				"schema app": loc(1, 0, " app doc"),
+			},
+		},
+		{
+			name: "create unlogged table",
+			sql:  "-- t doc\nCREATE UNLOGGED TABLE t (\n  id int\n);\n",
+			want: map[string]*catalog.SourceLocation{
+				"table t":     loc(1, 0, " t doc"),
+				"column t.id": loc(2, 2, ""),
+			},
+		},
+		{
+			name: "last statement without semicolon",
+			sql:  "CREATE TABLE a (id int);\n-- b doc\nCREATE TABLE b (id int)",
+			want: map[string]*catalog.SourceLocation{
+				"table a":     loc(0, 0, ""),
+				"column a.id": loc(0, 16, ""),
+				"table b":     loc(2, 0, " b doc"),
+				"column b.id": loc(2, 16, ""),
+			},
+		},
+		{
+			name: "create table keyword in comment above table",
+			sql:  "-- NOTE: CREATE TABLE users is legacy\n-- users doc\nCREATE TABLE users (\n  id int\n);\n",
+			want: map[string]*catalog.SourceLocation{
+				"table users":     loc(2, 0, " NOTE: CREATE TABLE users is legacy\n users doc"),
+				"column users.id": loc(3, 2, ""),
+			},
+		},
+		{
+			name: "create table keyword in detached comment above table",
+			sql:  "-- NOTE: CREATE TABLE users is legacy\n\n-- users doc\nCREATE TABLE users (\n  id int\n);\n",
+			want: map[string]*catalog.SourceLocation{
+				"table users":     loc(3, 0, " users doc", " NOTE: CREATE TABLE users is legacy"),
+				"column users.id": loc(4, 2, ""),
+			},
+		},
+		{
+			name: "create table keyword in comment above second statement",
+			sql:  "CREATE TABLE a (id int);\n-- CREATE TABLE b is next\nCREATE TABLE b (id int);\n",
+			want: map[string]*catalog.SourceLocation{
+				"table a":     loc(0, 0, ""),
+				"column a.id": loc(0, 16, ""),
+				"table b":     loc(2, 0, " CREATE TABLE b is next"),
+				"column b.id": loc(2, 16, ""),
+			},
+		},
+		{
+			name: "enum value quoted in comment above type",
+			sql:  "-- values: 'active' means live\nCREATE TYPE status AS ENUM (\n  -- live\n  'active',\n  -- dead\n  'inactive'\n);\n",
+			want: map[string]*catalog.SourceLocation{
+				"enum status":                loc(1, 0, " values: 'active' means live"),
+				"enum value status.active":   loc(3, 2, " live"),
+				"enum value status.inactive": loc(5, 2, " dead"),
+			},
+		},
+		{
+			name: "enum value with escaped quote",
+			sql:  "CREATE TYPE q AS ENUM (\n  -- first\n  'it''s',\n  -- second\n  'b'\n);\n",
+			want: map[string]*catalog.SourceLocation{
+				"enum q":            loc(0, 0, ""),
+				"enum value q.it's": loc(2, 2, " first"),
+				"enum value q.b":    loc(4, 2, " second"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmts, err := p.Parse(strings.NewReader(tc.sql), "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := newTestCatalog()
+			if err := c.Build(stmts); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, collectSourceLocations(c), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("source location mismatch:\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestUpdateErrors(t *testing.T) {
 	p := NewParser()
 	for i, tc := range []struct {

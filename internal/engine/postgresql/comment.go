@@ -3,6 +3,7 @@ package postgresql
 import (
 	"bytes"
 	"slices"
+	"sort"
 	"strings"
 
 	nodes "github.com/pganalyze/pg_query_go/v6"
@@ -15,19 +16,50 @@ type CommentsDispatcher struct {
 	groups    []*CommentGroup
 	contents  string
 	locations *SourceLocations
+	tokens    []*nodes.ScanToken
 }
 
 func (d *CommentsDispatcher) Contents(loc, len int) string {
 	return d.contents[loc : loc+len]
 }
 
-func (d *CommentsDispatcher) FindLocationInStatement(stmt *nodes.RawStmt, str string) int32 {
-	stmtContents := d.contents[stmt.StmtLocation : stmt.StmtLocation+stmt.StmtLen]
-	index := strings.Index(stmtContents, str)
-	if index >= 0 {
-		return stmt.StmtLocation + int32(index)
+// StmtLen is 0 for a final statement without a trailing semicolon.
+func (d *CommentsDispatcher) statementTokens(stmt *nodes.RawStmt) []*nodes.ScanToken {
+	end := int32(len(d.contents))
+	if stmt.StmtLen > 0 {
+		end = stmt.StmtLocation + stmt.StmtLen
 	}
-	return -1
+	first := sort.Search(len(d.tokens), func(i int) bool {
+		return d.tokens[i].Start >= stmt.StmtLocation
+	})
+	last := sort.Search(len(d.tokens), func(i int) bool {
+		return d.tokens[i].Start >= end
+	})
+	return d.tokens[first:last]
+}
+
+// RawStmt.StmtLocation points right after the previous statement, ahead of any
+// comments, so the statement starts at its first non-comment token.
+func (d *CommentsDispatcher) StatementStart(stmt *nodes.RawStmt) int32 {
+	for _, token := range d.statementTokens(stmt) {
+		switch token.Token {
+		case nodes.Token_SQL_COMMENT, nodes.Token_C_COMMENT:
+		default:
+			return token.Start
+		}
+	}
+	return stmt.StmtLocation
+}
+
+func (d *CommentsDispatcher) StringLiteralLocations(stmt *nodes.RawStmt) []int32 {
+	var locs []int32
+	for _, token := range d.statementTokens(stmt) {
+		switch token.Token {
+		case nodes.Token_SCONST, nodes.Token_USCONST:
+			locs = append(locs, token.Start)
+		}
+	}
+	return locs
 }
 
 func (d *CommentsDispatcher) SourceLocationWithComments(offset int32) *ast.SourceLocation {
@@ -188,5 +220,6 @@ func newCommentDispatcher(contents string, locations *SourceLocations) (*Comment
 		groups:    commentGroups,
 		contents:  contents,
 		locations: locations,
+		tokens:    result.Tokens,
 	}, nil
 }
