@@ -1737,6 +1737,36 @@ func convertIndexElem(n *pg.IndexElem) *ast.IndexElem {
 	}
 }
 
+// deparseExpr renders an expression node back to SQL. ast.Format drops
+// parentheses and quote escaping and does not support every expression node,
+// and Deparse rejects a bare expression, so the expression is wrapped in a
+// SELECT's WHERE clause.
+func deparseExpr(expr *pg.Node) (string, error) {
+	stmt, err := Deparse(&pg.ParseResult{
+		Version: parseTreeVersion(),
+		Stmts: []*pg.RawStmt{
+			{
+				Stmt: &pg.Node{
+					Node: &pg.Node_SelectStmt{
+						SelectStmt: &pg.SelectStmt{
+							WhereClause: expr,
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+
+	after, ok := strings.CutPrefix(stmt, "SELECT WHERE ")
+	if !ok {
+		return "", fmt.Errorf("unexpected deparse result: %s", stmt)
+	}
+	return after, nil
+}
+
 func convertIndexStmt(n *pg.IndexStmt) *ast.IndexStmt {
 	if n == nil {
 		return nil
@@ -1744,31 +1774,10 @@ func convertIndexStmt(n *pg.IndexStmt) *ast.IndexStmt {
 
 	var whereClauseStr *string
 	if n.WhereClause != nil {
-		// WhereClause は ast.Format が完全にサポートされていないのと
-		// Deparse で直接指定するとエラーになるため、 SELECT statement を使って変換する。
-		stmt, err := Deparse(&pg.ParseResult{
-			Version: parseTreeVersion(),
-			Stmts: []*pg.RawStmt{
-				{
-					Stmt: &pg.Node{
-						Node: &pg.Node_SelectStmt{
-							SelectStmt: &pg.SelectStmt{
-								WhereClause: n.WhereClause,
-							},
-						},
-					},
-				},
-			},
-		})
+		after, err := deparseExpr(n.WhereClause)
 		if err != nil {
 			panic(fmt.Sprintf("failed to deparse from index statement: %v", err))
 		}
-
-		after, ok := strings.CutPrefix(stmt, "SELECT WHERE ")
-		if !ok {
-			panic(fmt.Sprintf("expected deparse result from index statement: %s", stmt))
-		}
-
 		whereClauseStr = &after
 	}
 

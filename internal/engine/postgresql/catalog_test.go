@@ -1046,6 +1046,68 @@ func TestUpdate(t *testing.T) {
 	}
 }
 
+func TestColumnExprDeparse(t *testing.T) {
+	p := NewParser()
+
+	for _, tc := range []struct {
+		name          string
+		typ           string
+		clause        string
+		wantDefault   string
+		wantGenerated string
+	}{
+		{name: "parenthesized arithmetic", typ: "int", clause: "DEFAULT (1 + 2) * 3", wantDefault: "(1 + 2) * 3"},
+		{name: "escaped quote", typ: "text", clause: "DEFAULT 'it''s'", wantDefault: "'it''s'"},
+		{name: "current_timestamp", typ: "timestamptz", clause: "DEFAULT CURRENT_TIMESTAMP", wantDefault: "current_timestamp"},
+		{name: "current_date", typ: "date", clause: "DEFAULT CURRENT_DATE", wantDefault: "current_date"},
+		{name: "function call", typ: "timestamptz", clause: "DEFAULT now()", wantDefault: "now()"},
+		{name: "nextval regclass", typ: "bigint", clause: "DEFAULT nextval('seq'::regclass)", wantDefault: "nextval('seq'::regclass)"},
+		{name: "jsonb cast", typ: "jsonb", clause: "DEFAULT '{}'::jsonb", wantDefault: "'{}'::jsonb"},
+		{name: "enum literal", typ: "text", clause: "DEFAULT 'active'", wantDefault: "'active'"},
+		{name: "negative number", typ: "int", clause: "DEFAULT -1", wantDefault: "-1"},
+		{name: "generated parenthesized arithmetic", typ: "int", clause: "GENERATED ALWAYS AS ((a + b) * 2) STORED", wantGenerated: "(a + b) * 2"},
+		{name: "generated comparison", typ: "boolean", clause: "GENERATED ALWAYS AS (name = 'it''s') STORED", wantGenerated: "name = 'it''s'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			build := func(clause string) *catalog.Column {
+				t.Helper()
+				stmts, err := p.Parse(strings.NewReader("CREATE TABLE t (a int, b int, name text, c "+tc.typ+" "+clause+");"), "test")
+				if err != nil {
+					t.Fatalf("parse %q: %v", clause, err)
+				}
+				cat := newTestCatalog()
+				if err := cat.Build(stmts); err != nil {
+					t.Fatalf("build %q: %v", clause, err)
+				}
+				for _, col := range cat.Schemas[0].Tables[0].Columns {
+					if col.Name == "c" {
+						return col
+					}
+				}
+				t.Fatal("column c not found")
+				return nil
+			}
+
+			col := build(tc.clause)
+			if tc.wantGenerated != "" {
+				if !col.IsGenerated || col.GenerateExpr != tc.wantGenerated {
+					t.Errorf("generate_expr = %q (generated=%v), want %q", col.GenerateExpr, col.IsGenerated, tc.wantGenerated)
+				}
+				if again := build("GENERATED ALWAYS AS (" + col.GenerateExpr + ") STORED"); again.GenerateExpr != col.GenerateExpr {
+					t.Errorf("generate_expr does not round-trip: %q -> %q", col.GenerateExpr, again.GenerateExpr)
+				}
+				return
+			}
+			if !col.HasDefault || col.DefaultExpr != tc.wantDefault {
+				t.Errorf("default_expr = %q (has_default=%v), want %q", col.DefaultExpr, col.HasDefault, tc.wantDefault)
+			}
+			if again := build("DEFAULT " + col.DefaultExpr); again.DefaultExpr != col.DefaultExpr {
+				t.Errorf("default_expr does not round-trip: %q -> %q", col.DefaultExpr, again.DefaultExpr)
+			}
+		})
+	}
+}
+
 func TestUpdateErrors(t *testing.T) {
 	p := NewParser()
 	for i, tc := range []struct {
